@@ -1,0 +1,9 @@
+{
+    "name": "hyperdrive-js-tests",
+    "version": "0.0.1",
+    "private": true,
+    "dependencies": {
+        "corestore": "7.11.0",
+        "hyperdrive": "13.3.4"
+    }
+}

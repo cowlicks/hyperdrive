@@ -1,0 +1,49 @@
+[package]
+name = "hyperdrive"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Peer to Peer file system built on Hypercore"
+repository = "https://github.com/cowlicks/hyperdrive"
+documentation = "https://docs.rs/hyperdrive"
+readme = "README.md"
+keywords = ["dat", "p2p", "filesystem", "hypercore"]
+categories = ["asynchronous", "filesystem"]
+
+[dependencies]
+# Derives the blobs core's key. The version hypercore_schema hashes manifests with.
+blake2 = "0.11.0"
+corestore = "0.2.0"
+futures-lite = "2.7.0"
+hyperblobs = "0.3.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2.0.21"
+tracing = "0.1.45"
+
+[dependencies.hyperbee]
+version = "0.6.0"
+default-features = false
+
+[dependencies.hypercore]
+version = "0.17.0-alpha.3"
+default-features = false
+features = ["sparse"]
+
+[dev-dependencies]
+anyhow = "1"
+data-encoding = "2.11.1"
+rusty_nodejs_repl = "0.5.0"
+tempfile = "3.27.0"
+tokio = { version = "1.54.2", features = ["macros", "net", "rt", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+uint24le_framing = "0.2.1"
+
+# Unreleased: manifests, and what reading a drive needs of the crates built on them.
+[patch.crates-io]
+corestore = { path = "../store" }
+hyperbee = { path = "../bee" }
+hyperblobs = { path = "../blobs" }
+hypercore = { path = "../core" }
+hypercore-protocol = { path = "../protocol" }
+hypercore_schema = { path = "../schema" }
