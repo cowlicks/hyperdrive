@@ -6,7 +6,7 @@ use corestore::Corestore;
 use futures::future::{try_join, try_join_all};
 use futures_lite::{AsyncRead, AsyncReadExt, StreamExt};
 use hyperblobs::GetOptions;
-use hyperdrive::{Error, Hyperdrive, PutOptions};
+use hyperdrive::{Difference, Entry, Error, Hyperdrive, PutOptions};
 
 async fn contents(drive: &Hyperdrive, path: &str) -> Result<Option<Vec<u8>>, Error> {
     drive.get(path, &GetOptions::default()).await
@@ -266,5 +266,37 @@ async fn a_checkout_is_the_drive_as_it_was_and_read_only() -> Result<()> {
     assert!(matches!(old.del("/file").await, Err(Error::ReadOnly)));
     assert!(matches!(old.batch(), Err(Error::ReadOnly)));
     assert_eq!(drive.version(), version);
+    Ok(())
+}
+
+#[tokio::test]
+async fn diff_is_what_changed_in_a_folder_since_a_version() -> Result<()> {
+    let store = Corestore::new_mem().await;
+    let drive = Hyperdrive::open_writable(&store).await?;
+    let options = PutOptions::default();
+    for path in ["/folder/deleted", "/folder/replaced", "/folder/same"] {
+        drive.put(path, b"old", &options).await?;
+    }
+    let version_before = drive.version();
+    drive.put("/folder/replaced", b"new", &options).await?;
+    drive.put("/folder/added", b"new", &options).await?;
+    drive.put("/folder.txt", b"elsewhere", &options).await?;
+    drive.del("/folder/deleted").await?;
+
+    let differences = drive.diff(version_before, "/folder")?;
+    // Not part of the differences, as these have started.
+    drive.put("/folder/later", b"", &options).await?;
+    let differences: Vec<Difference> = differences.try_collect().await?;
+    let path = |entry: &Option<Entry>| entry.as_ref().map(|entry| entry.path.clone());
+    let paths: Vec<_> = differences
+        .iter()
+        .map(|difference| (path(&difference.before), path(&difference.after)))
+        .collect();
+    let [added, deleted, replaced] =
+        ["added", "deleted", "replaced"].map(|name| Some(format!("/folder/{name}")));
+    assert_eq!(
+        paths,
+        [(None, added), (deleted, None), (replaced.clone(), replaced),]
+    );
     Ok(())
 }

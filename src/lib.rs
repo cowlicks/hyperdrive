@@ -96,7 +96,7 @@ use path::{normalize, normalize_file_path, resolve_symlink};
 
 pub use batch::Batch;
 use entry::EntryValue;
-pub use entry::{Entry, PutOptions};
+pub use entry::{Difference, Entry, PutOptions};
 pub use error::Error;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -299,10 +299,34 @@ impl Hyperdrive {
         let folder = normalize(folder)?;
         let range = paths_in_folder_from(&folder, &format!("{folder}/"));
         let key_values = self.files().traverse(&range).await?;
-        Ok(key_values.map(|key_value| {
-            let key_value = key_value?;
-            let path = String::from_utf8(key_value.key).map_err(Error::PathNotUtf8)?;
-            Entry::decode(key_value.seq, path, key_value.value.as_deref())
+        Ok(key_values.map(|key_value| Entry::from_key_value(key_value?)))
+    }
+
+    /// What changed in `folder` and every folder below it, from the drive as it was at
+    /// `version_before` to as it is now, ordered by path. A file put again counts as changed, even
+    /// with the same contents. JS `drive.diff(version, folder)`, where `left` is after and `right`
+    /// before.
+    ///
+    /// This does not go through the whole drive, so it is fast when little changed. Later changes
+    /// do not affect the stream. To compare with a version other than the latest, use its
+    /// [checkout](Hyperdrive::checkout), which also says which versions there are.
+    ///
+    /// The contents of a file as it was are read from the checkout of `version_before`.
+    pub fn diff(
+        &self,
+        version_before: u64,
+        folder: &str,
+    ) -> Result<impl Stream<Item = Result<Difference>> + Send + use<>> {
+        let folder = normalize(folder)?;
+        let start = format!("{folder}/").into_bytes();
+        let range = start..end_of_folder(&folder);
+        let differences = self.files().diff(version_before, range);
+        Ok(differences.map(|difference| {
+            let hyperbee::Difference { before, after } = difference?;
+            Ok(Difference {
+                before: before.map(Entry::from_key_value).transpose()?,
+                after: after.map(Entry::from_key_value).transpose()?,
+            })
         }))
     }
 
@@ -447,9 +471,14 @@ fn paths_in_folder_from(folder: &str, first_path: &str) -> TraverseConfig {
     TraverseConfig {
         min_value: LimitValue::Finite(first_path.into()),
         min_inclusive: true,
-        // What is in the folder starts with `{folder}/`, and '0' is the character after '/'.
-        max_value: LimitValue::Finite(format!("{folder}0").into_bytes()),
+        max_value: LimitValue::Finite(end_of_folder(folder)),
         max_inclusive: false,
         reversed: false,
     }
+}
+
+/// The first path after everything in `folder`, all of which starts with `{folder}/`: '0' is the
+/// character after '/'.
+fn end_of_folder(folder: &str) -> Vec<u8> {
+    format!("{folder}0").into_bytes()
 }

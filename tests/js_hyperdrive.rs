@@ -16,7 +16,7 @@ use hypercore::{
     hypercore_handshake::{Cipher, state_machine::SecStream},
     replication::UpdateOptions,
 };
-use hyperdrive::{Error, Hyperdrive, PutOptions};
+use hyperdrive::{Difference, Entry, Error, Hyperdrive, PutOptions};
 use rusty_nodejs_repl::{Config, Repl};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -399,6 +399,78 @@ output(JSON.stringify(files));"
                 files.insert(path, contents.map(String::from_utf8).transpose()?.into());
             }
             assert!(in_js == serde_json::Value::Object(files), "{version}");
+        }
+        Ok(())
+    })
+    .await?;
+    js.repl.stop().await?;
+    Ok(())
+}
+
+/// Between any two versions of a JS drive, in either direction, the same entries differ as in JS.
+#[tokio::test]
+async fn finds_the_differences_js_does() -> Result<()> {
+    let mut js = JsDrive::start().await?;
+    js.run(WRITE_FILES).await?;
+    js.run(
+        "globalThis.versions = [0];
+for (let version = 1; version <= drive.version; version++) versions.push(version);
+for (let round = 0; round < 3; round++) {
+  const batch = drive.batch();
+  for (let i = round; i < 40; i += round + 1) await batch.put('/batch/' + i, 'round ' + round);
+  await batch.flush();
+  versions.push(drive.version);
+  for (let i = round; i < 40; i += 4) {
+    await drive.del('/batch/' + i);
+    versions.push(drive.version);
+  }
+}",
+    )
+    .await?;
+    let versions: Vec<u64> =
+        serde_json::from_value(js.json("output(JSON.stringify(versions));").await?)?;
+    let store = Corestore::new_mem().await;
+    let connection = js.connect(&store).await?;
+    let drive = Hyperdrive::open(&store, &js.key).await?;
+    while_connected(connection, async {
+        update(&drive).await?;
+        for folder in ["/", "/bin", "/batch", "/missing"] {
+            let in_js = js
+                .json(&format!(
+                    "const all = [];
+const seq = (entry) => entry && [entry.key, entry.seq];
+for (const after of versions) {{
+  const checkout = drive.checkout(after);
+  for (const before of versions) {{
+    const differences = [];
+    for await (const {{ left, right }} of checkout.diff(before, '{folder}')) {{
+      differences.push([seq(right), seq(left)]);
+    }}
+    all.push(differences);
+  }}
+  await checkout.close();
+}}
+output(JSON.stringify(all));"
+                ))
+                .await?;
+            let mut in_js = in_js.as_array().context("not an array")?.iter();
+            for &after in &versions {
+                let checkout = drive.checkout(after);
+                for &before in &versions {
+                    let differences: Vec<Difference> =
+                        checkout.diff(before, folder)?.try_collect().await?;
+                    let seq = |entry: Option<Entry>| entry.map(|entry| (entry.path, entry.seq));
+                    let differences: Vec<_> = differences
+                        .into_iter()
+                        .map(|difference| (seq(difference.before), seq(difference.after)))
+                        .collect();
+                    assert_eq!(
+                        Some(&serde_json::to_value(differences)?),
+                        in_js.next(),
+                        "{before} to {after} in {folder}"
+                    );
+                }
+            }
         }
         Ok(())
     })
