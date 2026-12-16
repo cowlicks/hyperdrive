@@ -1,6 +1,6 @@
 //! What a drive stores for each path.
 use hyperblobs::PutBlob;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result};
 
@@ -21,8 +21,17 @@ pub struct Entry {
     pub metadata: Option<serde_json::Value>,
 }
 
+/// Options for [`Hyperdrive::put`](crate::Hyperdrive::put).
+#[derive(Debug, Clone, Default)]
+pub struct PutOptions {
+    /// Mark the file as executable.
+    pub executable: bool,
+    /// Any JSON to store with the file.
+    pub metadata: Option<serde_json::Value>,
+}
+
 /// Where a file's contents are in the drive's [`Hyperblobs`](hyperblobs::Hyperblobs).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Blob {
     /// The blocks to read.
@@ -30,17 +39,23 @@ pub struct Blob {
     pub id: PutBlob,
     /// The blocks in `id` are not the contents but a list of the blocks that are, as JS writes
     /// them with `dedup: true`. Such a file cannot be read yet.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub block_map: bool,
 }
 
 /// An entry's value in the tree, as JSON.
-#[derive(Deserialize)]
-struct EntryValue {
-    executable: bool,
-    linkname: Option<String>,
-    blob: Option<Blob>,
-    metadata: Option<serde_json::Value>,
+#[derive(Serialize, Deserialize)]
+pub(crate) struct EntryValue {
+    pub(crate) executable: bool,
+    pub(crate) linkname: Option<String>,
+    pub(crate) blob: Option<Blob>,
+    pub(crate) metadata: Option<serde_json::Value>,
+}
+
+impl EntryValue {
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("an entry has only string keys, so it is valid JSON")
+    }
 }
 
 impl Entry {

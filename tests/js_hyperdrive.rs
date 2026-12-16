@@ -1,4 +1,4 @@
-//! Reading drives that JS hyperdrive 13 (`tests/js`) writes, replicated over TCP.
+//! Reading drives that JS hyperdrive 13 (`tests/js`) writes, and JS reading ours, over TCP.
 //!
 //! Needs Node.js and npm; the first run installs `tests/js`'s packages if they are missing.
 //!
@@ -16,7 +16,7 @@ use hypercore::{
     hypercore_handshake::{Cipher, state_machine::SecStream},
     replication::UpdateOptions,
 };
-use hyperdrive::{Error, Hyperdrive};
+use hyperdrive::{Error, Hyperdrive, PutOptions};
 use rusty_nodejs_repl::{Config, Repl};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -90,6 +90,14 @@ output(drive.key.toString('hex'));",
                 .expect("a drive key is 32 bytes"),
             _storage: storage,
         })
+    }
+
+    /// Run `code` and return the JSON it passes to the REPL's `output`.
+    async fn json(&mut self, code: &str) -> Result<serde_json::Value> {
+        let output = tokio::time::timeout(PATIENCE, self.repl.str_run(code))
+            .await
+            .with_context(|| format!("JS did not finish in time: {code}"))??;
+        serde_json::from_str(&output).with_context(|| format!("not JSON: {output}"))
     }
 
     async fn run(&mut self, code: &str) -> Result<()> {
@@ -332,6 +340,141 @@ await drive.put('/plain', 'plain');",
             Err(Error::DeduplicatedBlob(path)) if path == "/dedup"
         ));
         assert_eq!(contents(&drive, "/plain").await?, Some(b"plain".to_vec()));
+        Ok(())
+    })
+    .await?;
+    js.repl.stop().await?;
+    Ok(())
+}
+
+/// The same changes as [`WRITE_FILES`].
+async fn write_files(drive: &Hyperdrive) -> Result<()> {
+    let plain = PutOptions::default();
+    let script = PutOptions {
+        executable: true,
+        metadata: Some(serde_json::json!({ "tags": ["a", 1] })),
+    };
+    drive.put("/readme.md", b"hello from js", &plain).await?;
+    drive.put("/bin/run.sh", b"#!/bin/sh", &script).await?;
+    drive.put("/bin/nested/deep.txt", b"deep", &plain).await?;
+    drive
+        .put("/binary", b"a sibling whose name starts with bin", &plain)
+        .await?;
+    drive.put("/large", &large_file(), &plain).await?;
+    drive.put("/empty", b"", &plain).await?;
+    drive.put("/ünïcode/文件", b"non-ascii", &plain).await?;
+    drive.symlink("/link", "/readme.md").await?;
+    drive.put("/replaced", b"old", &plain).await?;
+    drive.put("/replaced", b"new", &plain).await?;
+    drive.put("/deleted", b"gone", &plain).await?;
+    assert!(drive.del("/deleted").await?);
+    Ok(())
+}
+
+/// With the same primary key, the same changes make the same drive: its key, and every block of
+/// both its cores after the header, but for the order of two fields in an entry's JSON.
+#[tokio::test]
+async fn writes_the_same_blocks_as_js() -> Result<()> {
+    let primary_key = [42; 32];
+    let mut js = JsDrive::start_with(&format!(
+        "await store.close();
+store = new Corestore(store.storage.path + '-keyed', {{ primaryKey: Buffer.from('{}', 'hex'), unsafe: true }});
+drive = new Hyperdrive(store.namespace('a drive'));",
+        HEXLOWER.encode(&primary_key)
+    ))
+    .await?;
+    js.run(WRITE_FILES).await?;
+
+    let dir = TempDir::new()?;
+    std::fs::write(dir.path().join("primary-key"), primary_key)?;
+    let store = Corestore::new_disk(dir.path())
+        .await?
+        .namespace("a drive")?;
+    let drive = Hyperdrive::open_writable(&store).await?;
+    write_files(&drive).await?;
+    assert_eq!(drive.key(), js.key);
+
+    for (name, core, first_block) in [
+        ("drive.core", drive.db().core(), 1),
+        ("drive.blobs.core", drive.blobs().await?.core(), 0),
+    ] {
+        let js_blocks = js
+            .json(&format!(
+                "const blocks = [];
+for (let i = 0; i < {name}.length; i++) {{
+  const block = (await {name}.get(i)).toString('latin1');
+  const reordered = block.replace(/(\"blockOffset\":\\d+),(\"byteOffset\":\\d+)/, '$2,$1');
+  blocks.push(Buffer.from(reordered, 'latin1').toString('hex'));
+}}
+output(JSON.stringify({{ key: {name}.key.toString('hex'), blocks }}));"
+            ))
+            .await?;
+        assert_eq!(js_blocks["key"], HEXLOWER.encode(&core.key()), "{name}");
+        let js_blocks = js_blocks["blocks"].as_array().context("no blocks")?;
+        assert_eq!(js_blocks.len() as u64, core.info().length, "{name}");
+        for index in first_block..core.info().length {
+            let block = core.get(index).await?.context("no block")?;
+            assert!(
+                js_blocks[index as usize] == HEXLOWER.encode(&block),
+                "{name} block {index} differs"
+            );
+        }
+    }
+    js.repl.stop().await?;
+    Ok(())
+}
+
+/// JS starts with nothing but the key of a drive in a Rust store, and sees later changes too.
+#[tokio::test]
+async fn js_reads_a_rust_drive() -> Result<()> {
+    let store = Corestore::new_mem().await;
+    let drive = Hyperdrive::open_writable(&store).await?;
+    write_files(&drive).await?;
+
+    let mut js = JsDrive::start_with(&format!(
+        "drive = new Hyperdrive(store, Buffer.from('{}', 'hex'));",
+        HEXLOWER.encode(&drive.key())
+    ))
+    .await?;
+    let connection = js.connect(&store).await?;
+    while_connected(connection, async {
+        let read = js
+            .json(
+                "while (!(await drive.entry('/replaced'))) await new Promise((r) => setTimeout(r, 10));
+const files = {};
+for await (const { key, value } of drive.list('/')) {
+  const contents = await drive.get(key);
+  files[key] = [contents && contents.toString(), value.executable, value.linkname, value.metadata];
+}
+output(JSON.stringify(files));",
+            )
+            .await?;
+        let large = String::from_utf8(large_file())?;
+        assert!(
+            read == serde_json::json!({
+                "/bin/nested/deep.txt": ["deep", false, null, null],
+                "/bin/run.sh": ["#!/bin/sh", true, null, { "tags": ["a", 1] }],
+                "/binary": ["a sibling whose name starts with bin", false, null, null],
+                "/empty": ["", false, null, null],
+                "/large": [large, false, null, null],
+                "/link": [null, false, "/readme.md", null],
+                "/readme.md": ["hello from js", false, null, null],
+                "/replaced": ["new", false, null, null],
+                "/ünïcode/文件": ["non-ascii", false, null, null],
+            }),
+            "JS read something else"
+        );
+
+        drive
+            .put("/later", b"written while connected", &PutOptions::default())
+            .await?;
+        let later = js
+            .json(
+                "while (!(await drive.entry('/later'))) await new Promise((r) => setTimeout(r, 10));
+output(JSON.stringify((await drive.get('/later')).toString()));",
+            )
+            .await?;
+        assert_eq!(later, "written while connected");
         Ok(())
     })
     .await?;

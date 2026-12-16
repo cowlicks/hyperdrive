@@ -1,11 +1,30 @@
 /*!
 A peer-to-peer file system built on [`hypercore`]: the Rust implementation of the
 [JavaScript `hyperdrive`](https://github.com/holepunchto/hyperdrive), compatible with version 13.
-Drives are read-only for now.
 
 A drive is two cores. Its key is the key of the first, a [`Hyperbee`] that maps each file's path to
 an [`Entry`]. The second, a [`Hyperblobs`], holds the files' contents, and its key is derived from
 the first core's manifest. Both live in a [`Corestore`], so replicating that replicates the drive.
+
+Each store has a drive of its own to write to, or one in every [`Corestore::namespace`]:
+
+```
+use corestore::Corestore;
+use hyperblobs::GetOptions;
+use hyperdrive::{Hyperdrive, PutOptions};
+
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let store = Corestore::new_mem().await;
+let drive = Hyperdrive::open_writable(&store).await?;
+drive.put("/hello.txt", b"hello world", &PutOptions::default()).await?;
+let contents = drive.get("/hello.txt", &GetOptions::default()).await?;
+assert_eq!(contents.as_deref(), Some(&b"hello world"[..]));
+# Ok(())
+# }
+```
+
+Anyone with a drive's key can read it:
 
 ```no_run
 use corestore::Corestore;
@@ -62,7 +81,7 @@ mod path;
 use std::sync::OnceLock;
 
 use corestore::Corestore;
-use futures_lite::{Stream, StreamExt};
+use futures_lite::{AsyncRead, Stream, StreamExt};
 use hyperbee::{
     Hyperbee,
     prefixed::{Prefixed, PrefixedConfig},
@@ -74,7 +93,8 @@ use hypercore::Hypercore;
 use content_manifest::content_manifest;
 use path::{normalize, normalize_file_path};
 
-pub use entry::{Blob, Entry};
+use entry::EntryValue;
+pub use entry::{Blob, Entry, PutOptions};
 pub use error::Error;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -82,13 +102,21 @@ type Result<T> = std::result::Result<T, Error>;
 /// The [`Hyperbee`] sub-tree the entries are in. JS `new SubEncoder('files', 'utf-8')`.
 const FILES_PREFIX: &[u8] = b"files";
 
+/// The name in its store of the core of a writable drive, as in JS.
+const DRIVE_CORE_NAME: &str = "db";
+
 /// A file system in a [`Corestore`], see the [crate docs](crate).
+///
+/// Changes wait for each other, so any number can run at once. That holds within one `Hyperdrive`:
+/// write to a drive through only one at a time, or a file's blocks could be mixed with another's.
 #[derive(Debug)]
 pub struct Hyperdrive {
     store: Corestore,
     db: Hyperbee,
     /// Set once the blobs core's key is known, which takes the drive's header and manifest.
     blobs: OnceLock<Hyperblobs>,
+    /// Held while changing `db`, where two changes at once would both build on the same tree.
+    db_write_lock: async_lock::Mutex<()>,
 }
 
 impl Hyperdrive {
@@ -96,17 +124,33 @@ impl Hyperdrive {
     /// has replicated: wait for that with `drive.db().core().update(..)`, or the drive reads as
     /// empty. JS `new Hyperdrive(store, key)`.
     pub async fn open(store: &Corestore, key: &[u8; 32]) -> Result<Self> {
-        let core = store.get_from_key(key).await?;
+        Self::from_core(store, store.get_from_key(key).await?)
+    }
+
+    /// Open the drive that belongs to `store`'s namespace, creating it if it does not exist. The
+    /// same store and namespace always give the same drive, the one JS gives for the same primary
+    /// key. JS `new Hyperdrive(store)`.
+    pub async fn open_writable(store: &Corestore) -> Result<Self> {
+        Self::from_core(store, store.get_from_name(DRIVE_CORE_NAME).await?)
+    }
+
+    fn from_core(store: &Corestore, core: Hypercore) -> Result<Self> {
         Ok(Self {
             store: store.clone(),
             db: Hyperbee::from_hypercore(core)?,
             blobs: OnceLock::new(),
+            db_write_lock: async_lock::Mutex::new(()),
         })
     }
 
     /// The drive's key, which is all another peer needs to read it. JS `drive.key`.
     pub fn key(&self) -> [u8; 32] {
         self.db.core().key()
+    }
+
+    /// Whether this store has the secret key needed to change the drive. JS `drive.writable`.
+    pub fn is_writable(&self) -> bool {
+        self.db.core().info().writeable
     }
 
     /// The tree of the drive's entries. JS `drive.db`.
@@ -117,8 +161,8 @@ impl Hyperdrive {
     /// The store of the files' contents. To read a file in chunks, give its [`Blob::id`] to
     /// [`Hyperblobs::read_stream`].
     ///
-    /// The first call waits for the drive's header if it is not stored locally. JS
-    /// `drive.getBlobs()`.
+    /// The first call waits for the drive's header if it is not stored locally, so for a drive that
+    /// is not writable it waits until something is written to it. JS `drive.getBlobs()`.
     pub async fn blobs(&self) -> Result<&Hyperblobs> {
         if let Some(blobs) = self.blobs.get() {
             return Ok(blobs);
@@ -134,15 +178,30 @@ impl Hyperdrive {
     /// blobs core in its header. The blobs core of any other has a manifest derived from the
     /// drive's.
     async fn open_blobs_core(&self) -> Result<Hypercore> {
-        let metadata = self.db.get_header().await?.metadata;
-        if let Some(content_feed) = metadata.and_then(|metadata| metadata.content_feed) {
-            let blobs_key = content_feed.first_chunk().ok_or(Error::NoBlobsKey)?;
-            return Ok(self.store.get_from_key(blobs_key).await?);
+        let core = self.db.core();
+        // A new drive gets its header with its first entry, which is written after its first blob.
+        let is_new = self.is_writable() && core.info().length == 0;
+        if !is_new && let Some(blobs_key) = self.blobs_key_in_header().await? {
+            return Ok(self.store.get_from_key(&blobs_key).await?);
         }
         // Stored before the header, which could not be verified without it.
-        let manifest = self.db.core().manifest().ok_or(Error::NoBlobsKey)?;
+        let manifest = core.manifest().ok_or(Error::NoBlobsKey)?;
         let blobs_manifest = content_manifest(&manifest, &self.key()).ok_or(Error::NoBlobsKey)?;
-        Ok(self.store.get_from_manifest(blobs_manifest, None).await?)
+        // The drive's signer also signs the blobs.
+        let key_pair = core.key_pair();
+        Ok(self
+            .store
+            .get_from_manifest(blobs_manifest, key_pair)
+            .await?)
+    }
+
+    async fn blobs_key_in_header(&self) -> Result<Option<[u8; 32]>> {
+        let metadata = self.db.get_header().await?.metadata;
+        let Some(content_feed) = metadata.and_then(|metadata| metadata.content_feed) else {
+            return Ok(None);
+        };
+        let blobs_key = content_feed.first_chunk().ok_or(Error::NoBlobsKey)?;
+        Ok(Some(*blobs_key))
     }
 
     fn files(&self) -> Prefixed {
@@ -203,5 +262,85 @@ impl Hyperdrive {
             let path = String::from_utf8(key_value.key).map_err(Error::PathNotUtf8)?;
             Entry::decode(key_value.seq, path, key_value.value.as_deref())
         }))
+    }
+
+    /// Store a file at `path`, replacing what is there. JS `drive.put(path, contents)`.
+    #[tracing::instrument(skip(self, contents), fields(contents_len = contents.len()))]
+    pub async fn put(&self, path: &str, contents: &[u8], options: &PutOptions) -> Result<()> {
+        self.put_reader(path, contents, options).await
+    }
+
+    /// [`Hyperdrive::put`] of everything `contents` yields, holding only some of it in memory, so a
+    /// file of any size can be stored. The file appears in the drive once it is complete. JS
+    /// `drive.createWriteStream(path)`.
+    ///
+    /// # Errors
+    /// If reading `contents` fails, the drive's files are unchanged, but what was read stays in the
+    /// blobs core, belonging to no file.
+    #[tracing::instrument(skip(self, contents))]
+    pub async fn put_reader(
+        &self,
+        path: &str,
+        contents: impl AsyncRead + Unpin,
+        options: &PutOptions,
+    ) -> Result<()> {
+        self.check_writable()?;
+        let path = normalize_file_path(path)?;
+        let id = self
+            .blobs()
+            .await?
+            .put_reader(contents, &hyperblobs::PutOptions::default())
+            .await?;
+        let value = EntryValue {
+            executable: options.executable,
+            linkname: None,
+            blob: Some(Blob {
+                id,
+                block_map: false,
+            }),
+            metadata: options.metadata.clone(),
+        };
+        self.put_entry(&path, &value).await
+    }
+
+    /// Make `path` a symlink to `target`, replacing what is there. `target` is stored as it is, and
+    /// does not have to exist. JS `drive.symlink(path, target)`.
+    #[tracing::instrument(skip(self))]
+    pub async fn symlink(&self, path: &str, target: &str) -> Result<()> {
+        self.check_writable()?;
+        let path = normalize_file_path(path)?;
+        let value = EntryValue {
+            executable: false,
+            linkname: Some(target.into()),
+            blob: None,
+            metadata: None,
+        };
+        self.put_entry(&path, &value).await
+    }
+
+    /// Delete the entry at `path`, returning whether there was one. A file's contents stay in the
+    /// blobs core. JS `drive.del(path)`.
+    #[tracing::instrument(skip(self))]
+    pub async fn del(&self, path: &str) -> Result<bool> {
+        self.check_writable()?;
+        let path = normalize_file_path(path)?;
+        let _writing = self.db_write_lock.lock().await;
+        Ok(self.files().del(path.as_bytes()).await?.is_some())
+    }
+
+    async fn put_entry(&self, path: &str, value: &EntryValue) -> Result<()> {
+        let _writing = self.db_write_lock.lock().await;
+        self.files()
+            .put(path.as_bytes(), Some(&value.encode()))
+            .await?;
+        Ok(())
+    }
+
+    /// Checked before a change does anything else, which could be to wait for a header.
+    fn check_writable(&self) -> Result<()> {
+        if !self.is_writable() {
+            return Err(Error::ReadOnly);
+        }
+        Ok(())
     }
 }

@@ -11,6 +11,9 @@ pub enum Error {
     /// Reading a file's contents failed.
     #[error("error from hyperblobs: {0}")]
     Hyperblobs(#[from] hyperblobs::Error),
+    /// Only whoever has the drive's secret key can change it.
+    #[error("the drive is read-only")]
+    ReadOnly,
     /// A path has more `..`s than folders to leave.
     #[error("the path {0:?} is outside the drive")]
     PathOutsideDrive(String),

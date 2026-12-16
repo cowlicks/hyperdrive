@@ -4,7 +4,14 @@ A peer-to-peer file system built on [Hypercore](https://crates.io/crates/hyperco
 counterpart of JavaScript's [hyperdrive](https://github.com/holepunchto/hyperdrive), compatible
 with version 13.
 
-Drives are read-only for now: open one by its key, replicate it, and read its files.
+Each `Corestore` (or namespace of one) has a drive of its own to write to:
+
+```rust,ignore
+let drive = Hyperdrive::open_writable(&store).await?;
+drive.put("/hello.txt", b"hello world", &PutOptions::default()).await?;
+```
+
+Anyone can read it given its key, `drive.key()`, and a connection to a peer that has it:
 
 ```rust,ignore
 let store = Corestore::new_disk("./my-store").await?;
@@ -21,10 +28,12 @@ while let Some(entry) = entries.next().await {
 let readme = drive.get("/README.md", &GetOptions::default()).await?;
 ```
 
-The crate docs have a complete example.
+`put_reader` stores a file too large for memory, and `symlink` and `del` do what they say. The crate
+docs have complete examples.
 
-Not supported yet: writing, files that JS wrote with `dedup: true`, older versions of a drive
-(`checkout`, `diff`), `watch`, and encrypted drives.
+Not supported yet: changing several files atomically (`batch`), following symlinks, files that JS
+wrote with `dedup: true`, older versions of a drive (`checkout`, `diff`), `watch`, and encrypted
+drives.
 
 # Development
 

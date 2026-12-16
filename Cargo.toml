@@ -11,6 +11,8 @@ keywords = ["dat", "p2p", "filesystem", "hypercore"]
 categories = ["asynchronous", "filesystem"]
 
 [dependencies]
+# Held by changes to the tree, so they queue. Fair, so none starves.
+async-lock = "3"
 # Derives the blobs core's key. The version hypercore_schema hashes manifests with.
 blake2 = "0.11.0"
 corestore = "0.2.0"
@@ -33,6 +35,7 @@ features = ["sparse"]
 [dev-dependencies]
 anyhow = "1"
 data-encoding = "2.11.1"
+futures = "0.3"
 rusty_nodejs_repl = "0.5.0"
 tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["macros", "net", "rt", "time"] }
