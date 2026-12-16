@@ -85,6 +85,7 @@ async fn changing_a_read_only_drive_fails_without_waiting() -> Result<()> {
             Err(Error::ReadOnly)
         ));
         assert!(matches!(drive.del("/a").await, Err(Error::ReadOnly)));
+        assert!(matches!(drive.batch(), Err(Error::ReadOnly)));
     })
     .await?;
     Ok(())
@@ -123,5 +124,112 @@ async fn deleting_says_whether_there_was_an_entry() -> Result<()> {
     assert!(drive.del("/file").await?);
     assert!(!drive.del("/file").await?);
     assert!(drive.entry("/file").await?.is_none());
+    Ok(())
+}
+
+/// The list is of the drive as it was when asked for, whatever changes while it is read.
+#[tokio::test]
+async fn changes_do_not_affect_a_list_already_started() -> Result<()> {
+    let store = Corestore::new_mem().await;
+    let drive = Hyperdrive::open_writable(&store).await?;
+    let path = |i: u32| format!("/{i:03}");
+    for i in (0..200).step_by(2) {
+        drive.symlink(&path(i), "/old").await?;
+    }
+    let mut entries = Box::pin(drive.list("/").await?);
+    let mut listed = vec![];
+    for i in 0..100 {
+        let entry = entries.next().await.expect("an entry is missing")?;
+        assert_eq!(entry.linkname.as_deref(), Some("/old"), "{}", entry.path);
+        listed.push(entry.path);
+        drive.symlink(&path(199 - i), "/new").await?;
+        drive.del(&path(i + 1)).await?;
+    }
+    assert!(entries.next().await.is_none());
+    assert_eq!(listed, (0..200).step_by(2).map(path).collect::<Vec<_>>());
+    Ok(())
+}
+
+async fn names(drive: &Hyperdrive, folder: &str) -> Result<Vec<String>> {
+    Ok(drive.readdir(folder)?.try_collect().await?)
+}
+
+#[tokio::test]
+async fn readdir_gives_each_name_in_a_folder_once() -> Result<()> {
+    let store = Corestore::new_mem().await;
+    let drive = Hyperdrive::open_writable(&store).await?;
+    assert!(names(&drive, "/").await?.is_empty());
+    for path in [
+        "/a", "/b", "/b.txt", "/b/c", "/b/d", "/b/d/e", "/b/d/f", "/b0", "/b0/x", "/b1", "/z/y/x",
+        "/é/ü",
+    ] {
+        drive.symlink(path, "/a").await?;
+    }
+    for (folder, expected) in [
+        ("/", &["a", "b", "b.txt", "b0", "b1", "z", "é"][..]),
+        ("b/", &["c", "d"]),
+        ("/b/d", &["e", "f"]),
+        ("/z", &["y"]),
+        ("/é", &["ü"]),
+        ("/a", &[]),
+        ("/missing", &[]),
+    ] {
+        assert_eq!(names(&drive, folder).await?, expected, "{folder}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_changes_nothing_until_it_is_committed() -> Result<()> {
+    let store = Corestore::new_mem().await;
+    let drive = Hyperdrive::open_writable(&store).await?;
+    let options = PutOptions::default();
+    for path in ["/replaced", "/deleted"] {
+        drive.put(path, b"old", &options).await?;
+    }
+    let length = drive.db().core().info().length;
+
+    for commit in [false, true] {
+        let mut batch = drive.batch()?;
+        batch.put("/added", b"new", &options).await?;
+        batch.put("/replaced", b"newer", &options).await?;
+        batch.put("/replaced", b"newest", &options).await?;
+        batch.symlink("/link", "/added")?;
+        batch.del("/deleted")?;
+        batch.del("/missing")?;
+        assert_eq!(drive.db().core().info().length, length);
+        if commit {
+            batch.commit().await?;
+        }
+    }
+    assert_eq!(names(&drive, "/").await?, ["added", "link", "replaced"]);
+    assert_eq!(contents(&drive, "/added").await?, Some(b"new".to_vec()));
+    assert_eq!(
+        contents(&drive, "/replaced").await?,
+        Some(b"newest".to_vec())
+    );
+    Ok(())
+}
+
+/// Nothing lands in the middle of a batch, which would fail it, nor does an open one hold up others.
+#[tokio::test]
+async fn batches_and_other_changes_at_the_same_time_all_succeed() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Corestore::new_disk(dir.path()).await?;
+    let drive = &Hyperdrive::open_writable(&store).await?;
+    let options = &PutOptions::default();
+    let mut open_batch = drive.batch()?;
+    open_batch.put("/open", b"", options).await?;
+    let batches = (0..10).map(|i| async move {
+        let mut batch = drive.batch()?;
+        for j in 0..5 {
+            batch.put(&format!("/{i}/{j}"), b"", options).await?;
+        }
+        batch.commit().await
+    });
+    let links = (0..20).map(|i| async move { drive.symlink(&format!("/link{i}"), "/0/0").await });
+    try_join(try_join_all(batches), try_join_all(links)).await?;
+    open_batch.commit().await?;
+    assert_eq!(drive.list("/").await?.count().await, 10 * 5 + 20 + 1);
     Ok(())
 }

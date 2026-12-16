@@ -28,11 +28,10 @@ while let Some(entry) = entries.next().await {
 let readme = drive.get("/README.md", &GetOptions::default()).await?;
 ```
 
-`put_reader` stores a file too large for memory, and `symlink` and `del` do what they say. The crate
+`put_reader` stores a file too large for memory, and `batch` changes several files at once. The crate
 docs have complete examples.
 
-Not supported yet: changing several files atomically (`batch`), `readdir`, writing with
-`dedup: true` (reading such files works), older versions of a drive (`checkout`, `diff`), `watch`,
+Not supported yet: writing with `dedup: true` (reading such files works), older versions of a drive (`checkout`, `diff`), `watch`,
 and encrypted drives.
 
 # Development

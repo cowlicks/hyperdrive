@@ -73,6 +73,7 @@ futures_lite::future::or(read, async {
     clippy::enum_glob_use
 )]
 
+mod batch;
 mod content_manifest;
 mod entry;
 mod error;
@@ -93,6 +94,7 @@ use hypercore::Hypercore;
 use content_manifest::content_manifest;
 use path::{normalize, normalize_file_path, resolve_symlink};
 
+pub use batch::Batch;
 use entry::EntryValue;
 pub use entry::{Entry, PutOptions};
 pub use error::Error;
@@ -118,7 +120,7 @@ pub struct Hyperdrive {
     db: Hyperbee,
     /// Set once the blobs core's key is known, which takes the drive's header and manifest.
     blobs: OnceLock<Hyperblobs>,
-    /// Held while changing `db`, where two changes at once would both build on the same tree.
+    /// Held while changing `db`, so that nothing else changes it while a batch is committed.
     db_write_lock: async_lock::Mutex<()>,
 }
 
@@ -270,20 +272,61 @@ impl Hyperdrive {
         folder: &str,
     ) -> Result<impl Stream<Item = Result<Entry>> + Send + use<>> {
         let folder = normalize(folder)?;
-        // Everything starting with `{folder}/`, as '0' is the character after '/'.
-        let range = TraverseConfig {
-            min_value: LimitValue::Finite(format!("{folder}/").into_bytes()),
-            min_inclusive: false,
-            max_value: LimitValue::Finite(format!("{folder}0").into_bytes()),
-            max_inclusive: false,
-            reversed: false,
-        };
+        let range = paths_in_folder_from(&folder, &format!("{folder}/"));
         let key_values = self.files().traverse(&range).await?;
         Ok(key_values.map(|key_value| {
             let key_value = key_value?;
             let path = String::from_utf8(key_value.key).map_err(Error::PathNotUtf8)?;
             Entry::decode(key_value.seq, path, key_value.value.as_deref())
         }))
+    }
+
+    /// The names of the files, symlinks and folders directly in `folder`, in order. Only what is
+    /// needed for that is read, not everything in the folders below. Empty if there is no such
+    /// folder. JS `drive.readdir(folder)`.
+    ///
+    /// Each name is found when the stream gets to it, so changes made meanwhile may show.
+    ///
+    /// A name that is both a file and a folder, which a drive can have, comes once, where JS can
+    /// repeat it. JS also leaves out `name0` if there is a folder `name`.
+    pub fn readdir(&self, folder: &str) -> Result<impl Stream<Item = Result<String>> + Send + '_> {
+        let folder = normalize(folder)?;
+        let first_path = format!("{folder}/");
+        Ok(futures_lite::stream::try_unfold(
+            first_path,
+            move |next_path| {
+                let folder = folder.clone();
+                async move { self.next_name_in_folder(&folder, next_path).await }
+            },
+        ))
+    }
+
+    /// The first name in `folder` from `next_path` on, and the path to look for the next one from.
+    async fn next_name_in_folder(
+        &self,
+        folder: &str,
+        mut next_path: String,
+    ) -> Result<Option<(String, String)>> {
+        loop {
+            let range = paths_in_folder_from(folder, &next_path);
+            let mut key_values = Box::pin(self.files().traverse(&range).await?);
+            let Some(key_value) = key_values.next().await else {
+                return Ok(None);
+            };
+            let path = String::from_utf8(key_value?.key).map_err(Error::PathNotUtf8)?;
+            let path_in_folder = &path[folder.len() + 1..];
+            let Some((name, _)) = path_in_folder.split_once('/') else {
+                // '\0' makes the very next path.
+                return Ok(Some((path_in_folder.into(), format!("{path}\0"))));
+            };
+            // Past everything in the folder `name`, as '0' is the character after '/'.
+            next_path = format!("{folder}/{name}0");
+            let path_of_name = format!("{folder}/{name}");
+            let is_also_a_file = self.files().get(path_of_name.as_bytes()).await?.is_some();
+            if !is_also_a_file {
+                return Ok(Some((name.into(), next_path)));
+            }
+        }
     }
 
     /// Store a file at `path`, replacing what is there. JS `drive.put(path, contents)`.
@@ -308,18 +351,27 @@ impl Hyperdrive {
     ) -> Result<()> {
         self.check_writable()?;
         let path = normalize_file_path(path)?;
+        let value = self.store_file(contents, options).await?;
+        self.put_entry(&path, &value).await
+    }
+
+    /// Store a file's contents, returning the entry to put in the tree for it.
+    async fn store_file(
+        &self,
+        contents: impl AsyncRead + Unpin,
+        options: &PutOptions,
+    ) -> Result<EntryValue> {
         let blob = self
             .blobs()
             .await?
             .put_reader(contents, &hyperblobs::PutOptions::default())
             .await?;
-        let value = EntryValue {
+        Ok(EntryValue {
             executable: options.executable,
             linkname: None,
             blob: Some(blob),
             metadata: options.metadata.clone(),
-        };
-        self.put_entry(&path, &value).await
+        })
     }
 
     /// Make `path` a symlink to `target`, replacing what is there. `target` is stored as it is, and
@@ -328,13 +380,7 @@ impl Hyperdrive {
     pub async fn symlink(&self, path: &str, target: &str) -> Result<()> {
         self.check_writable()?;
         let path = normalize_file_path(path)?;
-        let value = EntryValue {
-            executable: false,
-            linkname: Some(target.into()),
-            blob: None,
-            metadata: None,
-        };
-        self.put_entry(&path, &value).await
+        self.put_entry(&path, &EntryValue::symlink(target)).await
     }
 
     /// Delete the entry at `path`, returning whether there was one. A file's contents stay in the
@@ -345,6 +391,13 @@ impl Hyperdrive {
         let path = normalize_file_path(path)?;
         let _writing = self.db_write_lock.lock().await;
         Ok(self.files().del(path.as_bytes()).await?.is_some())
+    }
+
+    /// Start a [`Batch`] of changes to make all at once with [`Batch::commit`]. Fails if the drive
+    /// is read-only. JS `drive.batch()`.
+    pub fn batch(&self) -> Result<Batch<'_>> {
+        self.check_writable()?;
+        Ok(Batch::new(self))
     }
 
     async fn put_entry(&self, path: &str, value: &EntryValue) -> Result<()> {
@@ -361,5 +414,17 @@ impl Hyperdrive {
             return Err(Error::ReadOnly);
         }
         Ok(())
+    }
+}
+
+/// Every path in `folder` and the folders below it, from `first_path` on.
+fn paths_in_folder_from(folder: &str, first_path: &str) -> TraverseConfig {
+    TraverseConfig {
+        min_value: LimitValue::Finite(first_path.into()),
+        min_inclusive: true,
+        // What is in the folder starts with `{folder}/`, and '0' is the character after '/'.
+        max_value: LimitValue::Finite(format!("{folder}0").into_bytes()),
+        max_inclusive: false,
+        reversed: false,
     }
 }

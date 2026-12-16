@@ -541,6 +541,29 @@ output(JSON.stringify(files));",
         drive
             .put("/later", b"written while connected", &PutOptions::default())
             .await?;
+        let mut batch = drive.batch()?;
+        for path in ["/batch/a", "/batch/b", "/batch/folder/c"] {
+            batch
+                .put(path, path.as_bytes(), &PutOptions::default())
+                .await?;
+        }
+        batch.del("/replaced")?;
+        batch.commit().await?;
+        let after_batch = js
+            .json(
+                "while (await drive.entry('/replaced')) await new Promise((r) => setTimeout(r, 10));
+const names = [];
+for await (const name of drive.readdir('/batch')) names.push(name);
+output(JSON.stringify([names, (await drive.get('/batch/folder/c')).toString()]));",
+            )
+            .await?;
+        assert_eq!(
+            after_batch,
+            serde_json::json!([["a", "b", "folder"], "/batch/folder/c"])
+        );
+        let names: Vec<String> = drive.readdir("/batch")?.try_collect().await?;
+        assert_eq!(names, ["a", "b", "folder"]);
+
         let later = js
             .json(
                 "while (!(await drive.entry('/later'))) await new Promise((r) => setTimeout(r, 10));

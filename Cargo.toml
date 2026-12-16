@@ -11,7 +11,7 @@ keywords = ["dat", "p2p", "filesystem", "hypercore"]
 categories = ["asynchronous", "filesystem"]
 
 [dependencies]
-# Held by changes to the tree, so they queue. Fair, so none starves.
+# Held by changes to the tree, so none lands in the middle of a batch. Fair, so none starves.
 async-lock = "3"
 # Derives the blobs core's key. The version hypercore_schema hashes manifests with.
 blake2 = "0.11.0"

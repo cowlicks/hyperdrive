@@ -33,7 +33,7 @@ pub struct PutOptions {
 }
 
 /// An entry's value in the tree, as JSON.
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct EntryValue {
     pub(crate) executable: bool,
     pub(crate) linkname: Option<String>,
@@ -42,6 +42,15 @@ pub(crate) struct EntryValue {
 }
 
 impl EntryValue {
+    pub(crate) fn symlink(target: &str) -> Self {
+        Self {
+            executable: false,
+            linkname: Some(target.into()),
+            blob: None,
+            metadata: None,
+        }
+    }
+
     pub(crate) fn encode(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("an entry has only string keys, so it is valid JSON")
     }
