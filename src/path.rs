@@ -29,6 +29,15 @@ pub(crate) fn normalize_file_path(path: &str) -> Result<String> {
     Ok(normalized)
 }
 
+/// The path that a symlink at `link_path` to `target` leads to. JS
+/// `unixPathResolve(link_path, target)`, where a relative `target` starts from the link itself.
+pub(crate) fn resolve_symlink(link_path: &str, target: &str) -> Result<String> {
+    if target.starts_with(['/', '\\']) {
+        return normalize_file_path(target);
+    }
+    normalize_file_path(&format!("{link_path}/{target}"))
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -46,6 +55,27 @@ mod test {
         ] {
             assert_eq!(normalize_file_path(path).unwrap(), expected, "{path:?}");
         }
+    }
+
+    /// The expected paths are from JS `unix-path-resolve`.
+    #[test]
+    fn symlinks_resolve_as_in_js() {
+        for (link_path, target, expected) in [
+            ("/dir/link", "x", "/dir/link/x"),
+            ("/dir/link", "../x", "/dir/x"),
+            ("/dir/link", "/x", "/x"),
+            ("/dir/link", "./x/../y", "/dir/link/y"),
+        ] {
+            assert_eq!(resolve_symlink(link_path, target).unwrap(), expected);
+        }
+        assert!(matches!(
+            resolve_symlink("/link", "../../x"),
+            Err(Error::PathOutsideDrive(_))
+        ));
+        assert!(matches!(
+            resolve_symlink("/link", ".."),
+            Err(Error::RootIsNotAFile)
+        ));
     }
 
     #[test]

@@ -315,18 +315,66 @@ async fn sees_files_js_writes_while_connected() -> Result<()> {
     Ok(())
 }
 
-/// The blocks a deduplicated file's entry points to are not its contents, so reading it fails
-/// rather than returning them. It does not get in the way of the drive's other files.
+/// Two versions of a file that share blocks with each other, and repeat their own.
 #[tokio::test]
-async fn a_deduplicated_file_is_an_error() -> Result<()> {
+async fn reads_deduplicated_files() -> Result<()> {
     let mut js = JsDrive::start().await?;
     js.run(
-        "await new Promise((resolve, reject) => {
-const stream = drive.createWriteStream('/dedup', { dedup: true });
-stream.on('close', resolve).on('error', reject);
-stream.end(Buffer.alloc(200000, 'hyperdrive'));
+        "const writeVersion = (letters) => new Promise((resolve, reject) => {
+  const stream = drive.createWriteStream('/dedup', { dedup: true });
+  stream.on('close', resolve).on('error', reject);
+  for (const letter of letters) stream.write(Buffer.alloc(1000, letter));
+  stream.end();
 });
+await writeVersion('abac');
+await writeVersion('dacca');
 await drive.put('/plain', 'plain');",
+    )
+    .await?;
+    let store = Corestore::new_mem().await;
+    let connection = js.connect(&store).await?;
+    let drive = Hyperdrive::open(&store, &js.key).await?;
+    let expected: Vec<u8> = b"dacca".iter().flat_map(|&byte| [byte; 1000]).collect();
+    while_connected(connection, async {
+        update(&drive).await?;
+        let blob = drive.entry("/dedup").await?.and_then(|entry| entry.blob);
+        assert!(blob.is_some_and(|blob| blob.block_map));
+        for (start, length) in [(0, 5000), (999, 2), (1500, 3000), (4999, 100)] {
+            let range = GetOptions {
+                start: Some(start),
+                length: Some(length),
+                ..Default::default()
+            };
+            let end = (start + length).min(5000) as usize;
+            assert!(
+                drive.get("/dedup", &range).await?.as_deref()
+                    == Some(&expected[start as usize..end]),
+                "{start}, {length}"
+            );
+        }
+        assert_eq!(contents(&drive, "/plain").await?, Some(b"plain".to_vec()));
+        Ok(())
+    })
+    .await?;
+    js.repl.stop().await?;
+    Ok(())
+}
+
+/// Every symlink leads to the same entry, or the same failure, as in JS.
+#[tokio::test]
+async fn follows_symlinks_as_js_does() -> Result<()> {
+    let mut js = JsDrive::start().await?;
+    js.run(
+        "await drive.put('/folder/file', 'contents');
+await drive.symlink('/absolute', '/folder/file');
+await drive.symlink('/folder/relative', '../file');
+await drive.symlink('/folder/from-its-folder', 'file');
+await drive.symlink('/to-a-link', 'x/../../folder/relative');
+await drive.symlink('/nowhere', '/missing');
+await drive.symlink('/loop', '/loop');
+await drive.symlink('/outside', '../../x');
+await drive.symlink('/chain/0', '/folder/file');
+for (let i = 1; i < 17; i++) await drive.symlink('/chain/' + i, '/chain/' + (i - 1));",
     )
     .await?;
     let store = Corestore::new_mem().await;
@@ -334,12 +382,37 @@ await drive.put('/plain', 'plain');",
     let drive = Hyperdrive::open(&store, &js.key).await?;
     while_connected(connection, async {
         update(&drive).await?;
-        assert_eq!(paths(&drive, "/").await?, ["/dedup", "/plain"]);
-        assert!(matches!(
-            contents(&drive, "/dedup").await,
-            Err(Error::DeduplicatedBlob(path)) if path == "/dedup"
-        ));
-        assert_eq!(contents(&drive, "/plain").await?, Some(b"plain".to_vec()));
+        for (path, expected) in [
+            ("/folder/file", Some("/folder/file")),
+            ("/absolute", Some("/folder/file")),
+            ("/folder/relative", Some("/folder/file")),
+            ("/folder/from-its-folder", None),
+            ("/to-a-link", Some("/folder/file")),
+            ("/nowhere", None),
+            ("/missing", None),
+            ("/loop", Some("failed")),
+            ("/outside", Some("failed")),
+            // The file is the 16th entry looked at, and then the 17th.
+            ("/chain/14", Some("/folder/file")),
+            ("/chain/15", Some("failed")),
+        ] {
+            let in_js = js
+                .json(&format!(
+                    "const found = await drive.entry('{path}', {{ follow: true }})
+  .then((entry) => entry && entry.key, () => 'failed');
+output(JSON.stringify(found));"
+                ))
+                .await?;
+            assert_eq!(in_js, serde_json::json!(expected), "{path} in JS");
+            let followed = match drive.entry_following_symlinks(path).await {
+                Ok(entry) => entry.map(|entry| entry.path),
+                Err(Error::TooManySymlinks(_) | Error::PathOutsideDrive(_)) => {
+                    Some("failed".into())
+                }
+                Err(error) => return Err(error.into()),
+            };
+            assert_eq!(followed.as_deref(), expected, "{path}");
+        }
         Ok(())
     })
     .await?;

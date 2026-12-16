@@ -31,9 +31,10 @@ pub enum Error {
         /// What is wrong with it.
         source: serde_json::Error,
     },
-    /// The file at this path was written by JS with `dedup: true`, which cannot be read yet.
-    #[error("the file at {0:?} is deduplicated, which is not supported yet")]
-    DeduplicatedBlob(String),
+    /// Following a symlink led to another, and so on, more times than JS allows. They probably
+    /// point to each other.
+    #[error("too many symlinks to follow from {0:?}")]
+    TooManySymlinks(String),
     /// Neither the drive's header nor its manifest says which core its files' contents are in, so
     /// it is probably not a drive.
     #[error("the drive does not say which core its files' contents are in")]

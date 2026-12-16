@@ -15,8 +15,10 @@ pub struct Entry {
     pub executable: bool,
     /// What a symlink points to. `None` for a file.
     pub linkname: Option<String>,
-    /// Where the file's contents are. `None` for a symlink.
-    pub blob: Option<Blob>,
+    /// Where the file's contents are in the drive's [`Hyperblobs`](hyperblobs::Hyperblobs). `None`
+    /// for a symlink. Its `byte_length` is the file's size, unless its
+    /// [`block_map`](PutBlob::block_map) is set.
+    pub blob: Option<PutBlob>,
     /// Whatever JSON the writer stored with the file.
     pub metadata: Option<serde_json::Value>,
 }
@@ -30,25 +32,12 @@ pub struct PutOptions {
     pub metadata: Option<serde_json::Value>,
 }
 
-/// Where a file's contents are in the drive's [`Hyperblobs`](hyperblobs::Hyperblobs).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Blob {
-    /// The blocks to read.
-    #[serde(flatten)]
-    pub id: PutBlob,
-    /// The blocks in `id` are not the contents but a list of the blocks that are, as JS writes
-    /// them with `dedup: true`. Such a file cannot be read yet.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub block_map: bool,
-}
-
 /// An entry's value in the tree, as JSON.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct EntryValue {
     pub(crate) executable: bool,
     pub(crate) linkname: Option<String>,
-    pub(crate) blob: Option<Blob>,
+    pub(crate) blob: Option<PutBlob>,
     pub(crate) metadata: Option<serde_json::Value>,
 }
 

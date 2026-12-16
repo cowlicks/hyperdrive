@@ -91,10 +91,10 @@ use hyperblobs::{GetOptions, Hyperblobs, HyperblobsBuilder};
 use hypercore::Hypercore;
 
 use content_manifest::content_manifest;
-use path::{normalize, normalize_file_path};
+use path::{normalize, normalize_file_path, resolve_symlink};
 
 use entry::EntryValue;
-pub use entry::{Blob, Entry, PutOptions};
+pub use entry::{Entry, PutOptions};
 pub use error::Error;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -104,6 +104,9 @@ const FILES_PREFIX: &[u8] = b"files";
 
 /// The name in its store of the core of a writable drive, as in JS.
 const DRIVE_CORE_NAME: &str = "db";
+
+/// How many entries [`Hyperdrive::entry_following_symlinks`] looks at before giving up, as in JS.
+const MAX_ENTRIES_FOLLOWED: usize = 16;
 
 /// A file system in a [`Corestore`], see the [crate docs](crate).
 ///
@@ -158,7 +161,7 @@ impl Hyperdrive {
         &self.db
     }
 
-    /// The store of the files' contents. To read a file in chunks, give its [`Blob::id`] to
+    /// The store of the files' contents. To read a file in chunks, give its [`Entry::blob`] to
     /// [`Hyperblobs::read_stream`].
     ///
     /// The first call waits for the drive's header if it is not stored locally, so for a drive that
@@ -219,6 +222,28 @@ impl Hyperdrive {
         Entry::decode(seq, path, value.as_deref()).map(Some)
     }
 
+    /// The entry at `path`, or if that is a symlink, the one it leads to, whose
+    /// [`path`](Entry::path) can then be given to [`Hyperdrive::get`]. `None` if a symlink leads
+    /// nowhere. JS `drive.entry(path, { follow: true })`.
+    ///
+    /// As in JS, and unlike in a file system, a relative target starts from the symlink itself
+    /// rather than the folder it is in: `../b` at `/folder/a` leads to `/folder/b`. Only a symlink
+    /// at the end of a path is followed, not one that stands for a folder in it.
+    #[tracing::instrument(skip(self))]
+    pub async fn entry_following_symlinks(&self, path: &str) -> Result<Option<Entry>> {
+        let mut next_path = path.to_string();
+        for _ in 0..MAX_ENTRIES_FOLLOWED {
+            let Some(entry) = self.entry(&next_path).await? else {
+                return Ok(None);
+            };
+            let Some(target) = &entry.linkname else {
+                return Ok(Some(entry));
+            };
+            next_path = resolve_symlink(&entry.path, target)?;
+        }
+        Err(Error::TooManySymlinks(path.into()))
+    }
+
     /// The contents of the file at `path`, or the byte range of them that `options` selects.
     /// `None` if there is no entry, or it has no contents, as a symlink has none. JS
     /// `drive.get(path)`.
@@ -233,10 +258,7 @@ impl Hyperdrive {
         let Some(blob) = entry.blob else {
             return Ok(None);
         };
-        if blob.block_map {
-            return Err(Error::DeduplicatedBlob(entry.path));
-        }
-        Ok(Some(self.blobs().await?.get(&blob.id, options).await?))
+        Ok(Some(self.blobs().await?.get(&blob, options).await?))
     }
 
     /// The entries in `folder` and every folder below it, ordered by path, as the drive is now:
@@ -286,7 +308,7 @@ impl Hyperdrive {
     ) -> Result<()> {
         self.check_writable()?;
         let path = normalize_file_path(path)?;
-        let id = self
+        let blob = self
             .blobs()
             .await?
             .put_reader(contents, &hyperblobs::PutOptions::default())
@@ -294,10 +316,7 @@ impl Hyperdrive {
         let value = EntryValue {
             executable: options.executable,
             linkname: None,
-            blob: Some(Blob {
-                id,
-                block_map: false,
-            }),
+            blob: Some(blob),
             metadata: options.metadata.clone(),
         };
         self.put_entry(&path, &value).await
