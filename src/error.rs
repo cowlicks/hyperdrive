@@ -11,7 +11,8 @@ pub enum Error {
     /// Reading a file's contents failed.
     #[error("error from hyperblobs: {0}")]
     Hyperblobs(#[from] hyperblobs::Error),
-    /// Only whoever has the drive's secret key can change it.
+    /// Only whoever has the drive's secret key can change it, and nobody can change a
+    /// [checkout](crate::Hyperdrive::checkout).
     #[error("the drive is read-only")]
     ReadOnly,
     /// A path has more `..`s than folders to leave.

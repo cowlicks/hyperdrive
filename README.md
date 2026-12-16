@@ -28,10 +28,11 @@ while let Some(entry) = entries.next().await {
 let readme = drive.get("/README.md", &GetOptions::default()).await?;
 ```
 
-`put_reader` stores a file too large for memory, and `batch` changes several files at once. The crate
+`put_reader` stores a file too large for memory, `batch` changes several files at once, and
+`checkout` reads the drive as it was at an earlier version. The crate
 docs have complete examples.
 
-Not supported yet: writing with `dedup: true` (reading such files works), older versions of a drive (`checkout`, `diff`), `watch`,
+Not supported yet: writing with `dedup: true` (reading such files works), `diff`, `watch`,
 and encrypted drives.
 
 # Development

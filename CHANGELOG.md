@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hash and compat ones, including files written with `dedup: true`.
 - `Hyperdrive::entry_following_symlinks`. A relative target starts from the symlink itself, as in
   JS.
+- `Hyperdrive::checkout` reads the drive as it was at an earlier `Hyperdrive::version`.
 - `Hyperdrive::readdir` names what is directly in a folder.
 - `Hyperdrive::batch` starts a `Batch` of changes that `Batch::commit` makes all at once.
 - `Hyperdrive::open_writable` opens or creates the drive of a store's namespace, the same one JS

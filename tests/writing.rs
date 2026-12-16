@@ -233,3 +233,38 @@ async fn batches_and_other_changes_at_the_same_time_all_succeed() -> Result<()> 
     assert_eq!(drive.list("/").await?.count().await, 10 * 5 + 20 + 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_checkout_is_the_drive_as_it_was_and_read_only() -> Result<()> {
+    let store = Corestore::new_mem().await;
+    let drive = Hyperdrive::open_writable(&store).await?;
+    let options = PutOptions::default();
+    let empty = drive.checkout(drive.version());
+    drive.put("/file", b"old", &options).await?;
+    let old = drive.checkout(drive.version());
+    drive.put("/file", b"new", &options).await?;
+    drive.put("/folder/added", b"", &options).await?;
+    let before_deleting = drive.checkout(drive.version());
+    drive.del("/file").await?;
+
+    assert!(names(&empty, "/").await?.is_empty());
+    assert_eq!(names(&old, "/").await?, ["file"]);
+    assert_eq!(contents(&old, "/file").await?, Some(b"old".to_vec()));
+    assert_eq!(names(&before_deleting, "/").await?, ["file", "folder"]);
+    assert_eq!(
+        contents(&before_deleting, "/file").await?,
+        Some(b"new".to_vec())
+    );
+    assert_eq!(names(&drive, "/").await?, ["folder"]);
+
+    let version = drive.version();
+    assert!(!old.is_writable());
+    assert!(matches!(
+        old.put("/file", b"", &options).await,
+        Err(Error::ReadOnly)
+    ));
+    assert!(matches!(old.del("/file").await, Err(Error::ReadOnly)));
+    assert!(matches!(old.batch(), Err(Error::ReadOnly)));
+    assert_eq!(drive.version(), version);
+    Ok(())
+}

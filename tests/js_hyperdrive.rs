@@ -360,6 +360,53 @@ await drive.put('/plain', 'plain');",
     Ok(())
 }
 
+/// Every version of a JS drive, opened from its key alone, has the files and contents it has in JS.
+#[tokio::test]
+async fn checks_out_the_versions_js_does() -> Result<()> {
+    let mut js = JsDrive::start().await?;
+    js.run(WRITE_FILES).await?;
+    js.run(
+        "const batch = drive.batch();
+for (let i = 0; i < 20; i++) await batch.put('/batch/' + i, 'in a batch');
+await batch.flush();
+await drive.del('/batch/7');",
+    )
+    .await?;
+    let store = Corestore::new_mem().await;
+    let connection = js.connect(&store).await?;
+    let drive = Hyperdrive::open(&store, &js.key).await?;
+    while_connected(connection, async {
+        update(&drive).await?;
+        // Every one but those inside the batch.
+        let after_the_batch = drive.version() - 1;
+        let before_the_batch = after_the_batch - 20;
+        for version in (0..=before_the_batch).chain([after_the_batch, drive.version()]) {
+            let in_js = js
+                .json(&format!(
+                    "const files = {{}};
+const checkout = drive.checkout({version});
+for await (const {{ key }} of checkout.list('/')) {{
+  files[key] = (await checkout.get(key))?.toString() ?? null;
+}}
+await checkout.close();
+output(JSON.stringify(files));"
+                ))
+                .await?;
+            let checkout = drive.checkout(version);
+            let mut files = serde_json::Map::new();
+            for path in paths(&checkout, "/").await? {
+                let contents = contents(&checkout, &path).await?;
+                files.insert(path, contents.map(String::from_utf8).transpose()?.into());
+            }
+            assert!(in_js == serde_json::Value::Object(files), "{version}");
+        }
+        Ok(())
+    })
+    .await?;
+    js.repl.stop().await?;
+    Ok(())
+}
+
 /// Every symlink leads to the same entry, or the same failure, as in JS.
 #[tokio::test]
 async fn follows_symlinks_as_js_does() -> Result<()> {

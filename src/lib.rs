@@ -79,7 +79,7 @@ mod entry;
 mod error;
 mod path;
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use corestore::Corestore;
 use futures_lite::{AsyncRead, Stream, StreamExt};
@@ -118,8 +118,9 @@ const MAX_ENTRIES_FOLLOWED: usize = 16;
 pub struct Hyperdrive {
     store: Corestore,
     db: Hyperbee,
-    /// Set once the blobs core's key is known, which takes the drive's header and manifest.
-    blobs: OnceLock<Hyperblobs>,
+    /// Set once the blobs core's key is known, which takes the drive's header and manifest. Shared
+    /// with checkouts.
+    blobs: Arc<OnceLock<Hyperblobs>>,
     /// Held while changing `db`, so that nothing else changes it while a batch is committed.
     db_write_lock: async_lock::Mutex<()>,
 }
@@ -143,7 +144,7 @@ impl Hyperdrive {
         Ok(Self {
             store: store.clone(),
             db: Hyperbee::from_hypercore(core)?,
-            blobs: OnceLock::new(),
+            blobs: Arc::default(),
             db_write_lock: async_lock::Mutex::new(()),
         })
     }
@@ -153,9 +154,32 @@ impl Hyperdrive {
         self.db.core().key()
     }
 
-    /// Whether this store has the secret key needed to change the drive. JS `drive.writable`.
+    /// Whether the drive can be changed: this store has its secret key, and this is not a
+    /// [checkout](Hyperdrive::checkout). JS `drive.writable`.
     pub fn is_writable(&self) -> bool {
-        self.db.core().info().writeable
+        self.db.is_writable()
+    }
+
+    /// The version the drive is at, which each change increases. JS `drive.version`.
+    pub fn version(&self) -> u64 {
+        self.db.version()
+    }
+
+    /// The drive as it was at `version`, what [`Hyperdrive::version`] returned then. It reads like
+    /// any other and cannot be changed. JS `drive.checkout(version)`.
+    ///
+    /// Reading a version that has not been written yet, or not replicated, waits for it.
+    ///
+    /// A [`Batch`] makes one version, however much that increases the number. Reading a version in
+    /// between, such as from the [`seq`](Entry::seq) of one of its entries, is an error or finds
+    /// only some of the entries.
+    pub fn checkout(&self, version: u64) -> Hyperdrive {
+        Self {
+            store: self.store.clone(),
+            db: self.db.checkout(version),
+            blobs: self.blobs.clone(),
+            db_write_lock: async_lock::Mutex::new(()),
+        }
     }
 
     /// The tree of the drive's entries. JS `drive.db`.
@@ -185,7 +209,8 @@ impl Hyperdrive {
     async fn open_blobs_core(&self) -> Result<Hypercore> {
         let core = self.db.core();
         // A new drive gets its header with its first entry, which is written after its first blob.
-        let is_new = self.is_writable() && core.info().length == 0;
+        let info = core.info();
+        let is_new = info.writeable && info.length == 0;
         if !is_new && let Some(blobs_key) = self.blobs_key_in_header().await? {
             return Ok(self.store.get_from_key(&blobs_key).await?);
         }
