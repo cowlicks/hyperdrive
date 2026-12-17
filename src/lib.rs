@@ -400,6 +400,39 @@ impl Hyperdrive {
         Ok(changes.map(|change| Ok(change?)))
     }
 
+    /// Wait until what is at `path` is stored locally, fetching what is not from peers, so that it
+    /// can be read without a connection: the file there, and every file in the folder there and
+    /// the folders below it. `"/"` downloads the whole drive. JS `drive.download(path)`.
+    ///
+    /// This is of the drive as it is now. Do it again for later changes, which fetches only those.
+    /// What a symlink leads to is not downloaded, and finding nothing at `path` is not an error.
+    ///
+    /// Fetching lasts as long as the returned future, and what arrived before it is dropped is
+    /// kept. It waits for a peer that has the files, and something must poll the connection.
+    #[tracing::instrument(skip(self))]
+    pub async fn download(&self, path: &str) -> Result<()> {
+        let now = self.checkout(self.version());
+        let mut entries = vec![];
+        if !normalize(path)?.is_empty() {
+            entries.extend(now.entry(path).await?);
+        }
+        let in_folder: Vec<Entry> = now.list(path).await?.try_collect().await?;
+        for entry in &in_folder {
+            // Finding an entry by its path can take blocks of the tree that listing it did not.
+            now.entry(&entry.path).await?;
+        }
+        entries.extend(in_folder);
+        let blobs: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| entry.blob.as_ref())
+            .collect();
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        self.blobs().await?.download(blobs).await?;
+        Ok(())
+    }
+
     /// Store a file at `path`, replacing what is there. JS `drive.put(path, contents)`.
     #[tracing::instrument(skip(self, contents), fields(contents_len = contents.len()))]
     pub async fn put(&self, path: &str, contents: &[u8], options: &PutOptions) -> Result<()> {

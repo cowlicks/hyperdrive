@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hash and compat ones, including files written with `dedup: true`.
 - `Hyperdrive::entry_following_symlinks`. A relative target starts from the symlink itself, as in
   JS.
+- `Hyperdrive::download` fetches a file or folder, to read it offline later.
 - `Hyperdrive::watch` waits for something in a folder to change.
 - `Hyperdrive::diff` streams what changed in a folder since an earlier version.
 - `Hyperdrive::checkout` reads the drive as it was at an earlier `Hyperdrive::version`.

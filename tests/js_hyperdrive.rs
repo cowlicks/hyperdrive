@@ -117,6 +117,8 @@ peerSocket.pipe(drive.replicate(false)).pipe(peerSocket);"
         ))
         .await?;
         let (socket, _) = tokio::time::timeout(PATIENCE, listener.accept()).await??;
+        // Otherwise each small message waits about 40 ms for the one before to be acknowledged.
+        socket.set_nodelay(true)?;
         let framed = Uint24LELengthPrefixedFraming::new(socket.compat());
         let cipher = Cipher::new(
             Some(Box::new(framed)),
@@ -446,6 +448,114 @@ await drive.put('{path}', 'contents of {path}');"
     })
     .await?;
     js.repl.stop().await?;
+    Ok(())
+}
+
+/// Everything in the folder can be read without the connection, and nothing else was fetched.
+#[tokio::test]
+async fn downloads_a_folder_to_read_offline() -> Result<()> {
+    const FILES: usize = 60;
+    let mut js = JsDrive::start().await?;
+    js.run(&format!(
+        "const writeDeduplicated = (path, letters) => new Promise((resolve, reject) => {{
+  const stream = drive.createWriteStream(path, {{ dedup: true }});
+  stream.on('close', resolve).on('error', reject);
+  for (const letter of letters) stream.write(Buffer.alloc(1000, letter));
+  stream.end();
+}});
+await writeDeduplicated('/elsewhere/dedup', 'abac');
+// Spread over the tree, with files elsewhere in between.
+for (let i = 0; i < {FILES}; i++) {{
+  const n = (i * 37) % {FILES};
+  await drive.put('/folder/' + n, 'contents of ' + n);
+  for (const folder of ['a', 'elsewhere', 'z']) await drive.put('/' + folder + '/' + n, folder);
+}}
+await writeDeduplicated('/folder/nested/dedup', 'dacca');
+await drive.put('/folder/large', Buffer.alloc(200000, 'hyperdrive'));
+await drive.put('/folder/empty', Buffer.alloc(0));
+await drive.symlink('/folder/link', '/elsewhere/0');"
+    ))
+    .await?;
+    // From JS, as looking them up here would fetch more of the drive than the download did.
+    let blocks_elsewhere: Vec<u64> = serde_json::from_value(
+        js.json(
+            "const blocks = [];
+for (const path of ['/elsewhere/0', '/elsewhere/59', '/a/7', '/z/7']) {
+  blocks.push((await drive.entry(path)).value.blob.blockOffset);
+}
+output(JSON.stringify(blocks));",
+        )
+        .await?,
+    )?;
+    let store = Corestore::new_mem().await;
+    let connection = js.connect(&store).await?;
+    let drive = Hyperdrive::open(&store, &js.key).await?;
+    while_connected(connection, async {
+        update(&drive).await?;
+        drive.download("/folder").await?;
+        let blobs = drive.blobs().await?.core();
+        assert!(!blocks_elsewhere.iter().any(|block| blobs.has(*block)));
+        Ok(())
+    })
+    .await?;
+    js.repl.stop().await?;
+
+    let offline = async {
+        for n in 0..FILES {
+            let expected = format!("contents of {n}").into_bytes();
+            let path = format!("/folder/{n}");
+            let found = tokio::time::timeout(Duration::from_secs(1), contents(&drive, &path));
+            assert_eq!(found.await.context(path)??, Some(expected));
+        }
+        let deduplicated: Vec<u8> = b"dacca".iter().flat_map(|&byte| [byte; 1000]).collect();
+        assert!(contents(&drive, "/folder/nested/dedup").await? == Some(deduplicated));
+        assert!(contents(&drive, "/folder/large").await? == Some(large_file()));
+        assert_eq!(contents(&drive, "/folder/empty").await?, Some(vec![]));
+        assert_eq!(paths(&drive, "/folder").await?.len(), FILES + 4);
+        // All there already, so this does not need a peer.
+        drive.download("/folder").await?;
+        drive.download("/folder/large").await?;
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(PATIENCE, offline).await?
+}
+
+/// Finding a file compares its path with others, which can be outside the folder downloaded.
+#[tokio::test]
+async fn finds_every_file_of_a_downloaded_folder_offline() -> Result<()> {
+    const FOLDERS: usize = 20;
+    const FILES: usize = 40;
+    let mut js = JsDrive::start().await?;
+    js.run(&format!(
+        "const batch = drive.batch();
+for (let i = 0; i < {FOLDERS} * {FILES}; i++) {{
+  const n = (i * 337) % ({FOLDERS} * {FILES});
+  await batch.put('/' + (n % {FOLDERS}) + '/' + n, '');
+}}
+await batch.flush();"
+    ))
+    .await?;
+    let mut offline_drives = vec![];
+    for folder in 0..FOLDERS {
+        let store = Corestore::new_mem().await;
+        let connection = js.connect(&store).await?;
+        let drive = Hyperdrive::open(&store, &js.key).await?;
+        while_connected(connection, async {
+            update(&drive).await?;
+            Ok(drive.download(&format!("/{folder}")).await?)
+        })
+        .await?;
+        offline_drives.push(drive);
+    }
+    js.repl.stop().await?;
+
+    for (folder, drive) in offline_drives.iter().enumerate() {
+        for n in (folder..FOLDERS * FILES).step_by(FOLDERS) {
+            let path = format!("/{folder}/{n}");
+            let entry = tokio::time::timeout(Duration::from_secs(1), drive.entry(&path));
+            assert!(entry.await.context(path)??.is_some());
+        }
+    }
     Ok(())
 }
 
