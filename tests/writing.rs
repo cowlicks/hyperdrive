@@ -4,7 +4,7 @@ use std::{io, pin::Pin, task::Poll, time::Duration};
 use anyhow::Result;
 use corestore::Corestore;
 use futures::future::{try_join, try_join_all};
-use futures_lite::{AsyncRead, AsyncReadExt, StreamExt};
+use futures_lite::{AsyncRead, AsyncReadExt, StreamExt, future::poll_once};
 use hyperblobs::GetOptions;
 use hyperdrive::{Difference, Entry, Error, Hyperdrive, PutOptions};
 
@@ -298,5 +298,32 @@ async fn diff_is_what_changed_in_a_folder_since_a_version() -> Result<()> {
         paths,
         [(None, added), (deleted, None), (replaced.clone(), replaced),]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn watch_waits_for_a_change_in_the_folder() -> Result<()> {
+    let store = Corestore::new_mem().await;
+    let drive = Hyperdrive::open_writable(&store).await?;
+    let options = PutOptions::default();
+    let mut changes = Box::pin(drive.watch("/folder")?);
+    drive.put("/folder.txt", b"elsewhere", &options).await?;
+    assert!(poll_once(changes.next()).await.is_none());
+
+    let mut batch = drive.batch()?;
+    batch.put("/folder/a", b"", &options).await?;
+    batch.put("/folder/nested/b", b"", &options).await?;
+    assert!(poll_once(changes.next()).await.is_none());
+    batch.commit().await?;
+    let change = changes.next().await.unwrap()?;
+    assert_eq!(change.after, drive.version());
+    let differences: Vec<Difference> = drive
+        .checkout(change.after)
+        .diff(change.before, "/folder")?
+        .try_collect()
+        .await?;
+    assert_eq!(differences.len(), 2);
+
+    assert!(drive.checkout(change.after).watch("/folder").is_err());
     Ok(())
 }

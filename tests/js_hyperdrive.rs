@@ -407,6 +407,48 @@ output(JSON.stringify(files));"
     Ok(())
 }
 
+/// A reader is told of what JS writes without asking for updates.
+#[tokio::test]
+async fn watches_a_folder_js_changes() -> Result<()> {
+    let mut js = JsDrive::start().await?;
+    js.run("await drive.put('/folder/old', 'old');").await?;
+    let store = Corestore::new_mem().await;
+    let connection = js.connect(&store).await?;
+    let drive = Hyperdrive::open(&store, &js.key).await?;
+    while_connected(connection, async {
+        update(&drive).await?;
+        let mut changes = Box::pin(drive.watch("/folder")?);
+        for path in ["/folder/first", "/folder/second"] {
+            let write = format!(
+                "await drive.put('/elsewhere', 'not watched');
+await drive.put('{path}', 'contents of {path}');"
+            );
+            let (change, written) = tokio::join!(changes.next(), js.run(&write));
+            written?;
+            let change = change.context("the stream ended")??;
+            let differences: Vec<Difference> = drive
+                .checkout(change.after)
+                .diff(change.before, "/folder")?
+                .try_collect()
+                .await?;
+            let added: Vec<String> = differences
+                .into_iter()
+                .filter_map(|difference| difference.after)
+                .map(|entry| entry.path)
+                .collect();
+            assert_eq!(added, [path]);
+            assert_eq!(
+                contents(&drive, path).await?,
+                Some(format!("contents of {path}").into_bytes())
+            );
+        }
+        Ok(())
+    })
+    .await?;
+    js.repl.stop().await?;
+    Ok(())
+}
+
 /// Between any two versions of a JS drive, in either direction, the same entries differ as in JS.
 #[tokio::test]
 async fn finds_the_differences_js_does() -> Result<()> {

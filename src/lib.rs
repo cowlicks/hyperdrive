@@ -79,7 +79,10 @@ mod entry;
 mod error;
 mod path;
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    ops::Range,
+    sync::{Arc, OnceLock},
+};
 
 use corestore::Corestore;
 use futures_lite::{AsyncRead, Stream, StreamExt};
@@ -98,6 +101,7 @@ pub use batch::Batch;
 use entry::EntryValue;
 pub use entry::{Difference, Entry, PutOptions};
 pub use error::Error;
+pub use hyperbee::VersionChange;
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -318,9 +322,7 @@ impl Hyperdrive {
         folder: &str,
     ) -> Result<impl Stream<Item = Result<Difference>> + Send + use<>> {
         let folder = normalize(folder)?;
-        let start = format!("{folder}/").into_bytes();
-        let range = start..end_of_folder(&folder);
-        let differences = self.files().diff(version_before, range);
+        let differences = self.files().diff(version_before, whole_folder(&folder));
         Ok(differences.map(|difference| {
             let hyperbee::Difference { before, after } = difference?;
             Ok(Difference {
@@ -376,6 +378,26 @@ impl Hyperdrive {
                 return Ok(Some((name.into(), next_path)));
             }
         }
+    }
+
+    /// Wait for something in `folder` or the folders below it to change, from now on. Each time it
+    /// has, the stream yields the versions before and after. JS `drive.watch(folder)`, which yields
+    /// checkouts of the two.
+    ///
+    /// For what changed, use `drive.checkout(change.after).diff(change.before, folder)`.
+    ///
+    /// Changes made since the stream was last polled come as one, and not at all if they cancel
+    /// out. A drive written elsewhere is seen to change when it is replicated, for which something
+    /// must poll the connection. The stream ends after an error.
+    ///
+    /// Fails for a [checkout](Hyperdrive::checkout), which never changes.
+    pub fn watch(
+        &self,
+        folder: &str,
+    ) -> Result<impl Stream<Item = Result<VersionChange>> + Send + use<>> {
+        let folder = normalize(folder)?;
+        let changes = self.files().watch(whole_folder(&folder))?;
+        Ok(changes.map(|change| Ok(change?)))
     }
 
     /// Store a file at `path`, replacing what is there. JS `drive.put(path, contents)`.
@@ -475,6 +497,11 @@ fn paths_in_folder_from(folder: &str, first_path: &str) -> TraverseConfig {
         max_inclusive: false,
         reversed: false,
     }
+}
+
+/// Everything in `folder` and the folders below it.
+fn whole_folder(folder: &str) -> Range<Vec<u8>> {
+    format!("{folder}/").into_bytes()..end_of_folder(folder)
 }
 
 /// The first path after everything in `folder`, all of which starts with `{folder}/`: '0' is the
