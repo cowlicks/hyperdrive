@@ -768,6 +768,37 @@ output(JSON.stringify({{ key: {name}.key.toString('hex'), blocks }}));"
     Ok(())
 }
 
+/// JS reads every file of a drive that [`write_files`] wrote, and finds what it wrote.
+async fn js_reads_what_write_files_writes(js: &mut JsDrive) -> Result<()> {
+    let read = js
+        .json(
+            "while (!(await drive.entry('/replaced'))) await new Promise((r) => setTimeout(r, 10));
+const files = {};
+for await (const { key, value } of drive.list('/')) {
+  const contents = await drive.get(key);
+  files[key] = [contents && contents.toString(), value.executable, value.linkname, value.metadata];
+}
+output(JSON.stringify(files));",
+        )
+        .await?;
+    let large = String::from_utf8(large_file())?;
+    assert!(
+        read == serde_json::json!({
+            "/bin/nested/deep.txt": ["deep", false, null, null],
+            "/bin/run.sh": ["#!/bin/sh", true, null, { "tags": ["a", 1] }],
+            "/binary": ["a sibling whose name starts with bin", false, null, null],
+            "/empty": ["", false, null, null],
+            "/large": [large, false, null, null],
+            "/link": [null, false, "/readme.md", null],
+            "/readme.md": ["hello from js", false, null, null],
+            "/replaced": ["new", false, null, null],
+            "/ünïcode/文件": ["non-ascii", false, null, null],
+        }),
+        "JS read something else"
+    );
+    Ok(())
+}
+
 /// JS starts with nothing but the key of a drive in a Rust store, and sees later changes too.
 #[tokio::test]
 async fn js_reads_a_rust_drive() -> Result<()> {
@@ -782,32 +813,7 @@ async fn js_reads_a_rust_drive() -> Result<()> {
     .await?;
     let connection = js.connect(&store).await?;
     while_connected(connection, async {
-        let read = js
-            .json(
-                "while (!(await drive.entry('/replaced'))) await new Promise((r) => setTimeout(r, 10));
-const files = {};
-for await (const { key, value } of drive.list('/')) {
-  const contents = await drive.get(key);
-  files[key] = [contents && contents.toString(), value.executable, value.linkname, value.metadata];
-}
-output(JSON.stringify(files));",
-            )
-            .await?;
-        let large = String::from_utf8(large_file())?;
-        assert!(
-            read == serde_json::json!({
-                "/bin/nested/deep.txt": ["deep", false, null, null],
-                "/bin/run.sh": ["#!/bin/sh", true, null, { "tags": ["a", 1] }],
-                "/binary": ["a sibling whose name starts with bin", false, null, null],
-                "/empty": ["", false, null, null],
-                "/large": [large, false, null, null],
-                "/link": [null, false, "/readme.md", null],
-                "/readme.md": ["hello from js", false, null, null],
-                "/replaced": ["new", false, null, null],
-                "/ünïcode/文件": ["non-ascii", false, null, null],
-            }),
-            "JS read something else"
-        );
+        js_reads_what_write_files_writes(&mut js).await?;
 
         drive
             .put("/later", b"written while connected", &PutOptions::default())
@@ -845,6 +851,25 @@ output(JSON.stringify((await drive.get('/later')).toString()));",
         Ok(())
     })
     .await?;
+    js.repl.stop().await?;
+    Ok(())
+}
+
+/// An immutable copy of a Rust drive, with a key no one can write to, reads in JS like any other.
+#[tokio::test]
+async fn js_reads_an_immutable_rust_drive() -> Result<()> {
+    let store = Corestore::new_mem().await;
+    let drive = Hyperdrive::open_writable(&store).await?;
+    write_files(&drive).await?;
+    let copy = drive.immutable_copy(&store).await?;
+
+    let mut js = JsDrive::start_with(&format!(
+        "drive = new Hyperdrive(store, Buffer.from('{}', 'hex'));",
+        HEXLOWER.encode(&copy.key())
+    ))
+    .await?;
+    let connection = js.connect(&store).await?;
+    while_connected(connection, js_reads_what_write_files_writes(&mut js)).await?;
     js.repl.stop().await?;
     Ok(())
 }

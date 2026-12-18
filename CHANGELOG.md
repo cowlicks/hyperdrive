@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `Hyperdrive::immutable_copy`: a copy of a drive that no one can change, whose key follows from its
+  contents alone. Both its cores have a manifest with only a prologue, and its header names its
+  blobs core, so JS hyperdrive 13 reads it too.
 - `Hyperdrive::open` opens a drive in a `Corestore` by its key, to read it with `entry`,
   `get` and `list`. Reads drives written by JS hyperdrive 13, both those whose key is a manifest's
   hash and compat ones, including files written with `dedup: true`.

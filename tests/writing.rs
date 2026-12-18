@@ -327,3 +327,37 @@ async fn watch_waits_for_a_change_in_the_folder() -> Result<()> {
     assert!(drive.checkout(change.after).watch("/folder").is_err());
     Ok(())
 }
+
+/// A drive in a store of its own, with a key of its own, with these files.
+async fn drive_with(files: &[(&str, &[u8])]) -> Result<Hyperdrive> {
+    let drive = Hyperdrive::open_writable(&Corestore::new_mem().await).await?;
+    for (path, contents) in files {
+        drive.put(path, contents, &PutOptions::default()).await?;
+    }
+    Ok(drive)
+}
+
+/// The same files give the same key wherever they are copied from, and no one can change them.
+#[tokio::test]
+async fn an_immutable_copy_has_a_key_that_follows_from_its_files() -> Result<()> {
+    let files: [(&str, &[u8]); 2] = [("/a.txt", b"a"), ("/folder/b", &[7; 200_000])];
+    let first = drive_with(&files).await?;
+    let second = drive_with(&files).await?;
+    assert_ne!(first.key(), second.key());
+
+    let store = Corestore::new_mem().await;
+    let copy = first.immutable_copy(&store).await?;
+    assert_eq!(copy.key(), second.immutable_copy(&store).await?.key());
+    assert!(!copy.is_writable());
+    assert!(matches!(
+        copy.put("/c", b"c", &PutOptions::default()).await,
+        Err(Error::ReadOnly)
+    ));
+    for (path, expected) in files {
+        assert_eq!(contents(&copy, path).await?.as_deref(), Some(expected));
+    }
+
+    let other = drive_with(&[("/a.txt", b"A"), ("/folder/b", &[7; 200_000])]).await?;
+    assert_ne!(other.immutable_copy(&store).await?.key(), copy.key());
+    Ok(())
+}

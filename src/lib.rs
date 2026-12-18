@@ -87,12 +87,12 @@ use std::{
 use corestore::Corestore;
 use futures_lite::{AsyncRead, Stream, StreamExt};
 use hyperbee::{
-    Hyperbee,
+    Hyperbee, Metadata,
     prefixed::{Prefixed, PrefixedConfig},
     traverse::{LimitValue, TraverseConfig},
 };
 use hyperblobs::{GetOptions, Hyperblobs, HyperblobsBuilder};
-use hypercore::Hypercore;
+use hypercore::{Hypercore, Manifest, Prologue};
 
 use content_manifest::content_manifest;
 use path::{normalize, normalize_file_path, resolve_symlink};
@@ -151,6 +151,34 @@ impl Hyperdrive {
             blobs: Arc::default(),
             db_write_lock: async_lock::Mutex::new(()),
         })
+    }
+
+    /// A copy of the drive in `store` that no one can change, not even this drive's writer. Its key
+    /// follows from its contents alone, so the same contents give the same key on any computer.
+    ///
+    /// Each of its two cores has a manifest with a [`Prologue`], the hash of everything in it,
+    /// and no signer. Its header names its blobs core, so JS hyperdrive 13 reads it too. The
+    /// contents are this drive's entries as they are now, in a new tree, and all of this drive's
+    /// blobs core, including blobs no entry uses any more.
+    pub async fn immutable_copy(&self, store: &Corestore) -> Result<Hyperdrive> {
+        let blobs_core = copy_into_core_without_a_signer(store, self.blobs().await?.core()).await?;
+        // A tree written anywhere would do: only its blocks are copied.
+        let scratch = Corestore::new_mem().await;
+        let entries = Hyperbee::from_hypercore(scratch.get_from_name(DRIVE_CORE_NAME).await?)?;
+        let metadata = Metadata {
+            content_feed: Some(blobs_core.key().to_vec()),
+            user_data: None,
+        };
+        entries.create_header(Some(metadata)).await?;
+        let mut key_values = Box::pin(self.db.traverse(TraverseConfig::default()).await?);
+        while let Some(key_value) = key_values.next().await {
+            let key_value = key_value?;
+            entries
+                .put(&key_value.key, key_value.value.as_deref())
+                .await?;
+        }
+        let db_core = copy_into_core_without_a_signer(store, entries.core()).await?;
+        Self::from_core(store, db_core)
     }
 
     /// The drive's key, which is all another peer needs to read it. JS `drive.key`.
@@ -519,6 +547,25 @@ impl Hyperdrive {
         }
         Ok(())
     }
+}
+
+/// A core in `store` that holds `source`'s blocks as they are now, and that no one can change.
+async fn copy_into_core_without_a_signer(
+    store: &Corestore,
+    source: &Hypercore,
+) -> Result<Hypercore> {
+    let manifest = Manifest {
+        quorum: 0,
+        signers: vec![],
+        prologue: Some(Prologue {
+            hash: source.tree_hash(),
+            length: source.info().length,
+        }),
+        ..Manifest::default_signer([0; 32])
+    };
+    let core = store.get_from_manifest(manifest, None).await?;
+    core.copy_prologue(source).await?;
+    Ok(core)
 }
 
 /// Every path in `folder` and the folders below it, from `first_path` on.
