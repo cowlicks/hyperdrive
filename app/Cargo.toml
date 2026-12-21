@@ -1,0 +1,42 @@
+[package]
+name = "hyperdrive-app"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Browse hyperdrives in a desktop window"
+repository = "https://github.com/cowlicks/hyperdrive"
+publish = false
+
+# The page and its API go through a custom URL scheme to Rust in the same process, as in
+# `hrss/desktop`. The library is the API, testable without a window; `main.rs` is the window.
+[dependencies]
+hyperdrive = { path = ".." }
+hyperdrive-network = { path = "../network" }
+axum = "0.8"
+corestore = "0.2.0"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+# 2.13: an older tauri can resolve against newer tauri-utils it does not build with.
+tauri = "2.13"
+tokio = { version = "1.54.2", features = ["rt", "sync", "time"] }
+# To call the API without a server (`ServiceExt::oneshot`).
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dependencies.hypercore]
+version = "0.17.0-alpha.3"
+default-features = false
+features = ["sparse"]
+
+[build-dependencies]
+tauri-build = "2"
+
+[dev-dependencies]
+anyhow = "1"
+# The DHT node the tests find each other through.
+hyperdht = "0.3.0"
+hyperswarm = "0.3.0"
+serde_json = "1"
+tempfile = "3.27.0"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }

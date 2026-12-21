@@ -35,6 +35,19 @@ let readme = drive.get("/README.md", &GetOptions::default()).await?;
 Not supported yet: writing with `dedup: true` (reading such files works) and
 encrypted drives.
 
+# The workspace
+
+Besides the library, this repository holds:
+
+- `network/` (`hyperdrive-network`): finds the peers of drives on the DHT and replicates with them,
+  with one swarm for every drive in a corestore. It also reads and writes drive keys as JS does.
+- `app/` (`hyperdrive-app`): a desktop app, in a Tauri window, to browse drives. For now it lists the
+  folders of a drive whose key you paste. Run it with `cargo run -p hyperdrive-app`. It needs
+  Tauri's system libraries, such as WebKitGTK on Linux.
+
+`cargo build` and `cargo test` in this folder build only the library. Add `-p <crate>` or
+`--workspace` for the rest.
+
 # Development
 
 Until the crates it depends on are released, this one is built against checkouts of them in the

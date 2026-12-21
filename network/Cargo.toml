@@ -1,0 +1,18 @@
+[package]
+name = "hyperdrive-network"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Find the peers of hyperdrives on the DHT, and replicate with them"
+repository = "https://github.com/cowlicks/hyperdrive"
+
+[dependencies]
+corestore = "0.2.0"
+data-encoding = "2.11.1"
+futures = "0.3"
+hypercore-protocol = "0.10.0"
+hyperswarm = "0.3.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["macros", "time"] }
+tracing = "0.1.45"
+

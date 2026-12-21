@@ -1,0 +1,11 @@
+body { font-family: system-ui, sans-serif; margin: 1.5rem; }
+#open { display: flex; gap: 0.5rem; }
+#key { flex: 1; font-family: monospace; padding: 0.4rem; }
+#path { margin-top: 1rem; font-weight: bold; }
+#path button { all: unset; cursor: pointer; color: #2563eb; }
+#status { color: #555; }
+#items { list-style: none; padding: 0; }
+#items li { display: flex; gap: 0.5rem; padding: 0.3rem 0; border-bottom: 1px solid #eee; }
+#items li.folder { cursor: pointer; color: #2563eb; }
+#items .name { flex: 1; }
+#items .size { color: #555; }

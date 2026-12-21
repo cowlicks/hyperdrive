@@ -10,6 +10,11 @@ readme = "README.md"
 keywords = ["dat", "p2p", "filesystem", "hypercore"]
 categories = ["asynchronous", "filesystem"]
 
+# The library is the root package. `cargo build` and `cargo test` here build only it, so they need
+# none of the app's system libraries: add `-p hyperdrive-app` or `--workspace` for the rest.
+[workspace]
+members = ["app", "network"]
+
 [dependencies]
 # Held by changes to the tree, so none lands in the middle of a batch. Fair, so none starves.
 async-lock = "3"
